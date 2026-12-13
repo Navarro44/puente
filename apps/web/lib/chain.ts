@@ -1,3 +1,21 @@
+/**
+ * Server-side chain clients.
+ *
+ * publicClient — read-only; used by server actions to read escrow state and to
+ * re-read receipts that the browser wallet submitted.
+ *
+ * makeWalletClient — server-side signing. As of Phase 2 the BUYER no longer
+ * signs here: buyer actions are signed in the browser via wagmi
+ * (lib/actions/buyer-actions.ts prepares, the wallet signs). The helper is kept
+ * for the signers that legitimately remain server-side:
+ *   • supplier   — pending migration in P2-3b
+ *   • arbitrator — stays server-side until KMS
+ * The oracle signs from its own process (apps/oracle), not here.
+ *
+ * There is deliberately no getBuyerWalletClient(): a buyer key must never be
+ * readable by this application again.
+ */
+
 import { createPublicClient, createWalletClient, http } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { baseSepolia } from 'viem/chains';
@@ -18,9 +36,6 @@ function makeWalletClient(envKey: string, label: string) {
     transport: http(RPC_URL),
   });
 }
-
-export const getBuyerWalletClient = () =>
-  makeWalletClient('BUYER_PRIVATE_KEY', 'buyer on-chain actions');
 
 export const getSupplierWalletClient = () =>
   makeWalletClient('SUPPLIER_PRIVATE_KEY', 'supplier on-chain actions');

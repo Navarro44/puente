@@ -5,8 +5,12 @@ import { getServiceClient } from '../../../../../lib/supabase/service';
 import { StateBadge } from '../../../../../components/state-badge';
 import { MilestoneTimeline } from '../../../../../components/milestone-timeline';
 import { formatUsdc, formatDate, truncateAddress } from '../../../../../lib/format';
-import { fundTransaction, confirmShipment, confirmReceipt } from '../../../../../lib/actions/transaction';
-import { raiseDispute } from '../../../../../lib/actions/dispute';
+import { confirmShipment } from '../../../../../lib/actions/transaction';
+import {
+  FundAction,
+  ConfirmReceiptAction,
+  RaiseDisputeAction,
+} from '../../../../../components/buyer-actions';
 import { publicClient } from '../../../../../lib/chain';
 import { deployment } from '../../../../../lib/deployments';
 import { EscrowAbi } from '@puente/shared';
@@ -40,14 +44,31 @@ export default async function TransactionDetailPage({
 
   if (!tx) notFound();
 
-  const [{ data: milestones }, { data: bols }, { data: messages }, { data: dispute }, { data: auditEvents }] =
-    await Promise.all([
+  const [
+    { data: milestones },
+    { data: bols },
+    { data: messages },
+    { data: dispute },
+    { data: auditEvents },
+    { data: buyerWallet },
+  ] = await Promise.all([
       db.from('milestones').select('*').eq('transaction_id', tx.id).order('index'),
       db.from('bills_of_lading').select('*').eq('transaction_id', tx.id).order('uploaded_at', { ascending: false }),
       db.from('messages').select('*, sender:users(email)').eq('transaction_id', tx.id).order('sent_at'),
       db.from('disputes').select('*').eq('transaction_id', tx.id).maybeSingle(),
       db.from('audit_events').select('*').eq('transaction_id', tx.id).order('occurred_at', { ascending: false }),
+      // Buyer wallet registered to this org — the only account allowed to sign
+      // buyer actions. Passed to the client components for the connection gate.
+      db
+        .from('org_wallets')
+        .select('wallet_address')
+        .eq('organization_id', profile.organization_id)
+        .eq('role', 'buyer')
+        .limit(1)
+        .maybeSingle(),
     ]);
+
+  const registeredBuyerWallet = (buyerWallet?.wallet_address as string) ?? null;
 
   const supplier = tx.supplier as Record<string, string> | null;
   const bol = bols?.[0];
@@ -287,20 +308,14 @@ export default async function TransactionDetailPage({
           {/* Actions */}
           <Section title="Actions">
             <div className="space-y-3">
-              {/* Fund */}
+              {/* Fund — wallet-signed: approve then fund */}
               {tx.state === 'Created' && (
-                <form action={fundTransaction}>
-                  <input type="hidden" name="transaction_id" value={tx.id} />
-                  <div className="mb-2 p-3 bg-blue-50 rounded text-xs text-blue-700">
-                    Funding: {formatUsdc(tx.amount)} + {formatUsdc(tx.fee)} fee = {formatUsdc((BigInt(tx.amount) + BigInt(tx.fee)).toString())} total
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-2 px-4 rounded text-sm transition-colors"
-                  >
-                    Fund Escrow
-                  </button>
-                </form>
+                <FundAction
+                  transactionId={tx.id}
+                  registeredBuyerWallet={registeredBuyerWallet}
+                  amount={tx.amount}
+                  fee={tx.fee}
+                />
               )}
 
               {/* Confirm Shipment */}
@@ -344,20 +359,12 @@ export default async function TransactionDetailPage({
                 </div>
               )}
 
-              {/* Confirm Receipt */}
+              {/* Confirm Receipt — wallet-signed */}
               {tx.state === 'PartialReleased' && (
-                <form action={confirmReceipt}>
-                  <input type="hidden" name="transaction_id" value={tx.id} />
-                  <div className="mb-2 p-3 bg-purple-50 rounded text-xs text-purple-700">
-                    Tranche 1 (30%) released. Confirm receipt to release the remaining 70%.
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full bg-green-600 hover:bg-green-700 text-white font-medium py-2 px-4 rounded text-sm transition-colors"
-                  >
-                    Confirm Receipt
-                  </button>
-                </form>
+                <ConfirmReceiptAction
+                  transactionId={tx.id}
+                  registeredBuyerWallet={registeredBuyerWallet}
+                />
               )}
 
               {/* Completed / Resolved */}
@@ -369,28 +376,12 @@ export default async function TransactionDetailPage({
                 </div>
               )}
 
-              {/* Raise Dispute */}
+              {/* Raise Dispute — wallet-signed */}
               {['Funded', 'Shipped', 'PartialReleased'].includes(tx.state) && !dispute && (
-                <form action={raiseDisputeAction} className="space-y-2 pt-2 border-t border-gray-100 mt-2">
-                  <input type="hidden" name="transaction_id" value={tx.id} />
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">
-                      Dispute reason
-                    </label>
-                    <textarea
-                      name="reason"
-                      rows={2}
-                      placeholder="Describe the issue…"
-                      className="w-full rounded border border-gray-300 px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-red-500"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full bg-red-600 hover:bg-red-700 text-white font-medium py-2 px-4 rounded text-sm transition-colors"
-                  >
-                    Raise Dispute
-                  </button>
-                </form>
+                <RaiseDisputeAction
+                  transactionId={tx.id}
+                  registeredBuyerWallet={registeredBuyerWallet}
+                />
               )}
             </div>
           </Section>
@@ -438,19 +429,15 @@ export default async function TransactionDetailPage({
   );
 }
 
-// Bound server action wrappers for dispute resolution
+// Bound server action wrapper for arbitrator dispute resolution.
+// The arbitrator stays server-signed by design (KMS migration is a later task),
+// so this remains a plain server action rather than a wallet-signed flow.
 async function resolveDisputeWithId(txId: string, disputeId: string, formData: FormData) {
   'use server';
   const { resolveDispute } = await import('../../../../../lib/actions/dispute');
   formData.set('transaction_id', txId);
   formData.set('dispute_id', disputeId);
   return resolveDispute(formData);
-}
-
-async function raiseDisputeAction(formData: FormData) {
-  'use server';
-  const { raiseDispute } = await import('../../../../../lib/actions/dispute');
-  return raiseDispute(formData);
 }
 
 function WalletRegisterRow({
